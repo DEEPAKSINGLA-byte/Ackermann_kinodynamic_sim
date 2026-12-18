@@ -20,6 +20,95 @@ Your objective is to write an autonomous path planning and control algorithm in 
 
 ---
 
+## Solution Architecture
+
+The autonomous navigation stack in [apps/candidate_template.cpp](apps/candidate_template.cpp) is split into a **Kinodynamic Hybrid A\* Planner** (`CandidateSolver::solve`), a **Closed-Loop Path Tracking Controller** (`computeControl`), and an **Event-Driven Navigation State Machine** communicating with `simulator_node` (`ackermann_sim::GameWorld`) over TCP port `8091`.
+
+### System & Control Loop Diagram
+
+```mermaid
+flowchart LR
+    subgraph SIM["Simulator Server (simulator_node / GameWorld)"]
+        GRID["OccupancyGrid\n100m x 100m, 0.2m res"]
+        MODEL["VehicleModel\nAckermann Bicycle (dt = 0.05s)\nsteer rate <= 1.0 rad/s"]
+        GUI["OpenCV Visualizer\n(800x800)"]
+        GRID --> MODEL
+        MODEL --> GUI
+    end
+
+    subgraph CLIENT["Autonomous Client (candidate_template)"]
+        SM["Navigation State Machine\nSTOPPING -> WAIT_SKIP -> PLANNING -> TRACKING"]
+        PLANNER["Hybrid A* Planner\n(CandidateSolver::solve, std::async)"]
+        CTRL["Closed-Loop Tracker\nFeedforward + CTE + Yaw Feedback\n& Speed Modulation"]
+        REPLAN{"Tracking Error Check\n|e_y| > 1.0m or |e_theta| > 0.5rad\n(2s cooldown)"}
+
+        SM -->|"Start / Replan / Next Goal"| PLANNER
+        PLANNER -->|"Dense Pose2D Path"| CTRL
+        CTRL --> REPLAN
+        REPLAN -->|"Trigger Replan"| SM
+    end
+
+    SIM -->|"CONFIG, WAYPOINTS, GRID\nTELEMETRY (20 Hz sim)"| SM
+    CTRL -->|"CTRL v delta"| SIM
+    PLANNER -->|"TRAJ x y yaw v;..."| GUI
+    SM -->|"SKIP_WAYPOINT idx"| SIM
+    SIM -->|"WAYPOINT_SKIPPED / REJECTED"| SM
+```
+
+### Client Execution State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> STOPPING: "Load CONFIG, WAYPOINTS, GRID\nSend CTRL 0 0"
+    STOPPING --> WAIT_SKIP: "Stopped (|v|<0.01, |delta|<0.01)\n& intermediate target 1.2m radius blocked\n-> send SKIP_WAYPOINT"
+    WAIT_SKIP --> STOPPING: "WAYPOINT_SKIPPED\nadvance active_goal_idx"
+    STOPPING --> PLANNING: "Stopped & target reachable\nlaunch std::async Hybrid A*"
+    PLANNING --> TRACKING: "Path ready -> upload TRAJ"
+    TRACKING --> STOPPING: "Intermediate waypoint reached (< 0.80m)\nOR tracking error > threshold"
+    TRACKING --> [*]: "TELEMETRY goal_done == 1\nor collision / disconnect"
+```
+
+---
+
+### Core Components (`apps/candidate_template.cpp`)
+
+#### 1. Kinodynamic Hybrid A\* Planner (`CandidateSolver::solve`)
+Plans collision-free, dynamically feasible forward and reverse trajectories from the vehicle's current pose to the active target:
+- **Goal Region Check (`goalRegionHasFreeCell`)**: Verifies at least one free occupancy cell exists within the goal tolerance (`0.40` m final, `0.80` m intermediate) before expanding nodes.
+- **Discretized Closed-Set Key (`StateKey`)**:
+  - Position bins: `0.5` m × `0.5` m (`floor(x / 0.5)`, `floor(y / 0.5)`)
+  - Heading bins: `15°` increments (`24` bins across `[0, 2π)`)
+  - Driving direction: `FORWARD` or `REVERSE`
+- **Motion Primitives & Kinematic Rollout (`stepVehicle`)**:
+  - Expands `10` primitives per node: `2` speeds (`max_speed = 2.5` m/s, `min_speed = -1.5` m/s) × `5` steering targets (`-max_steer`, `-0.5*max_steer`, `0`, `0.5*max_steer`, `+max_steer`).
+  - Integrates each primitive for `5` steps at `sim_dt = 0.1` s (`0.5` s per edge) using the Ackermann bicycle model while enforcing the simulator's `1.0` rad/s steering-rate limit.
+- **Footprint Collision Checking (`isStateCollision`)**:
+  - Samples the vehicle body (`rear_overhang = 0.8` m, `front_overhang = 0.7` m, `width = 1.8` m) inflated by a safety margin equal to grid resolution (`0.2` m) around all corners, bumper edges, side edges, and center at `0.1` m spacing.
+- **Cost & Heuristic Function**:
+  - Edge cost `g`: `dist * 1.0` + `dist * 2.0` (reverse penalty) + `10.0` (gear/direction switch penalty) + `|delta - prev_delta| * 0.5` (steering smoothness penalty).
+  - Heuristic `h`: Euclidean distance to goal + `0.1 * heading_err` (heading error applied for final goal; disabled for intermediate waypoints).
+  - Node expansion cap: `250,000` nodes.
+- **Dense Trajectory Reconstruction**: Re-rolls the winning parent chain at `0.1` s steps so the tracker and simulator `TRAJ` overlay receive smooth intermediate poses and rate-limited steering values.
+
+#### 2. Closed-Loop Path Tracking Controller (`computeControl`)
+Tracks the planned trajectory at every `TELEMETRY` tick while keeping the car stable through tight turns and 3-point maneuvers:
+- **Forward-Monotonic Nearest-Point & Lookahead Search**: Advances `nearest_idx` along the planned path and scans `1.5` m ahead for upcoming gear reversals and final-approach deceleration.
+- **Feedforward + Feedback Steering Law**:
+  $$\delta = \delta_{\text{ff}} - K_{\text{CTE}} \cdot e_y + K_{\text{YAW}} \cdot e_\theta$$
+  where $\delta_{\text{ff}}$ is the planned steering at `nearest_idx + 1`, $e_y$ is the signed cross-track error (`K_CTE = 0.5`), and $e_\theta$ is the signed heading error (`K_YAW = 1.0`, sign-inverted during reverse tracking), clamped to `±max_steer`.
+- **Adaptive Speed Modulation**:
+  - Base speed: `max_speed` (`2.5` m/s) forward or `min_speed` (`-1.5` m/s) reverse.
+  - `0.25×` speed when a forward/reverse gear switch is detected within `1.5` m ahead.
+  - `0.5×` speed during tight steering (`|delta| > 0.4` rad) or elevated lateral error (`|e_y| > 1.0` m).
+  - `0.5×` speed when approaching the final trajectory endpoint (`< 2.0` m), dropping to `(0, 0)` inside final goal tolerances (`dist < 0.40` m, `|yaw_err| < 0.30` rad).
+
+#### 3. Online Replanning & Multi-Waypoint Handling
+- **Async Non-Blocking Planning**: Runs `CandidateSolver::solve` via `std::async` while streaming `CTRL 0 0` so the TCP control loop never stalls or triggers a timeout while planning.
+- **Closed-Loop Replanning**: Monitors tracking errors each tick; if `|e_y| > 1.0` m or `|e_theta| > 0.5` rad (subject to a `2.0` s cooldown), the vehicle halts and replans from its live telemetry pose.
+- **Multi-Goal & Blocked Waypoint Policy**: Plans one leg at a time across `WAYPOINTS` (with `0.80` m intermediate acceptance radius) and issues `SKIP_WAYPOINT` if an intermediate waypoint's `1.2` m acceptance circle is completely occupied on the grid.
+
+---
+
 ## Available Scenarios
 
 | Scenario ID | Name | Description |
